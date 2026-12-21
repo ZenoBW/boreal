@@ -1,0 +1,22 @@
+{
+  "name": "boreal-ai",
+  "version": "1.0.0",
+  "description": "Boreal: a self-hosted AI chat website. One small Node server keeps your API keys private and streams replies to a clean chat page.",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "models": "node server.js --list-models"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "ai",
+    "chat",
+    "self-hosted",
+    "claude",
+    "openai",
+    "gemini"
+  ]
+}
