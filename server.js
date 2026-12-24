@@ -231,6 +231,34 @@ function parseFrameAncestors(value, host, warnings) {
   return out;
 }
 
+// Firebase sign-in: email and password accounts that live in the owner's own Firebase project.
+// A mistake here must never leave the site open, so a bad setting turns into { broken } and nobody can sign in.
+function parseEmailList(value) {
+  const out = new Set();
+  for (const raw of String(value || '').split(/[\s,;]+/)) {
+    const e = raw.trim().toLowerCase();
+    if (e && e.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) out.add(e);
+  }
+  return out;
+}
+function parseFirebase(env, warnings) {
+  const apiKey = stripQuotes(envStr(env.FIREBASE_API_KEY));
+  const projectId = stripQuotes(envStr(env.FIREBASE_PROJECT_ID));
+  if (!apiKey && !projectId) return null;
+  const broken = (message) => {
+    warnings.push(message + ' Nobody can sign in until this is fixed.');
+    return { broken: 'Sign-in is not set up correctly on the server. The owner needs to check the Firebase settings.', allowed: new Set() };
+  };
+  if (!apiKey || !projectId) return broken('To use Firebase sign-in, set both FIREBASE_API_KEY and FIREBASE_PROJECT_ID.');
+  if (!/^[\x21-\x7e]{20,200}$/.test(apiKey)) return broken('FIREBASE_API_KEY does not look like a Firebase web API key (it starts with AIza).');
+  if (!/^[a-z0-9][a-z0-9-]{3,40}$/.test(projectId)) return broken('FIREBASE_PROJECT_ID should be the project ID from Firebase project settings, for example my-app-1a2b3.');
+  const listed = envStr(env.ALLOWED_EMAILS);
+  const allowed = parseEmailList(listed);
+  if (listed && !allowed.size) return broken('ALLOWED_EMAILS has no valid email address in it.');
+  if (!allowed.size) warnings.push('ALLOWED_EMAILS is not set, so every account in your Firebase project can sign in. Boreal never creates accounts itself.');
+  return { apiKey, projectId, allowed: allowed.size ? allowed : null, secret: stripQuotes(envStr(env.SESSION_SECRET)) };
+}
+
 function buildConfig(env) {
   env = env || process.env;
   const warnings = [];
@@ -249,8 +277,13 @@ function buildConfig(env) {
   const hostName = detectHost(env);
   if (hostName && !rawProxy) warnings.push(`This looks like ${hostName}. Set TRUST_PROXY to 1, or the rate limits and the sign-in lockout treat every visitor as one person.`);
 
-  const password = env.ACCESS_PASSWORD ? stripQuotes(String(env.ACCESS_PASSWORD)) : '';
+  let password = env.ACCESS_PASSWORD ? stripQuotes(String(env.ACCESS_PASSWORD)) : '';
   if (env.ACCESS_PASSWORD && !password) warnings.push('ACCESS_PASSWORD is set but blank, so the site has no password.');
+  const firebase = parseFirebase(env, warnings);
+  if (firebase && password) {
+    warnings.push('Firebase sign-in is on, so ACCESS_PASSWORD is ignored.');
+    password = '';
+  }
   const forceDemo = envBool(env.DEMO_MODE);
   const rawOutput = envStr(env.MAX_OUTPUT_TOKENS);
 
@@ -260,6 +293,7 @@ function buildConfig(env) {
     host: envStr(env.HOST) || '0.0.0.0',
     appName: envStr(env.APP_NAME).replace(/[\r\n]+/g, ' ').slice(0, 40) || 'Boreal',
     password,
+    firebase,
     sessionDays: int('SESSION_DAYS', 30, 1, 365),
     trustProxy,
     hostName,
@@ -934,6 +968,349 @@ function createApp(cfg, deps) {
     return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${clear ? 0 : cfg.sessionDays * 86400}${isHttps(req) ? '; Secure' : ''}`;
   }
 
+  // ----- Firebase sign-in and per-account chat storage -----
+  // Accounts live in the owner's Firebase project. The server signs people in through Firebase's REST API, so the
+  // page needs no Firebase code and the Content-Security-Policy stays as strict as before. The browser only ever holds
+  // an encrypted cookie. Chats are kept in the owner's Firestore under users/<id>/chats/<chat id>, and every call to
+  // Firestore carries the signed-in person's own Firebase token, so the Firestore rules (see the README) decide access.
+  const fb = cfg.firebase || null;
+  const fbLive = !!(fb && !fb.broken);
+  const FB_TIMEOUT_MS = 15000;
+  const FS_MAX_DOC_BYTES = 900000; // Firestore stops at 1 MiB per document
+  const FS_ROOT = fbLive ? 'https://firestore.googleapis.com/v1/projects/' + encodeURIComponent(fb.projectId) + '/databases/(default)/documents' : '';
+  const idTokens = new Map();   // account id -> { token, exp (ms), refresh }
+  const refreshing = new Map(); // account id -> the refresh in progress
+  const syncLimiter = new Windowed(600, 60000);
+  // Cookie contents are encrypted (AES-GCM) because they hold the person's Firebase refresh token.
+  const fbSealKey = fbLive ? crypto.scryptSync(fb.secret || (fb.apiKey + '|' + fb.projectId), 'boreal-firebase-session-v1', 32) : null;
+  function sealSession(obj) {
+    const iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv('aes-256-gcm', fbSealKey, iv);
+    const ct = Buffer.concat([c.update(JSON.stringify(obj), 'utf8'), c.final()]);
+    return Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64url');
+  }
+  function openSession(text) {
+    try {
+      const b = Buffer.from(String(text), 'base64url');
+      if (b.length < 30) return null;
+      const d = crypto.createDecipheriv('aes-256-gcm', fbSealKey, b.subarray(0, 12));
+      d.setAuthTag(b.subarray(12, 28));
+      const o = JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'));
+      return isPlainObject(o) ? o : null;
+    } catch { return null; }
+  }
+  function fbCookie(req, sess) {
+    const maxAge = sess ? cfg.sessionDays * 86400 : 0;
+    const value = sess ? sealSession({ u: sess.u, e: sess.e, r: sess.r, x: Math.floor(Date.now() / 1000) + maxAge }) : '';
+    return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${isHttps(req) ? '; Secure' : ''}`;
+  }
+  function sessionOf(req) {
+    if (!fbLive) return null;
+    const v = parseCookies(req.headers.cookie)[COOKIE_NAME];
+    if (!v) return null;
+    const o = openSession(v);
+    if (!o || typeof o.u !== 'string' || typeof o.e !== 'string' || typeof o.r !== 'string' || !(Number(o.x) > Date.now() / 1000)) return null;
+    if (fb.allowed && !fb.allowed.has(o.e)) return null;
+    return o;
+  }
+  async function fbFetch(url, init) {
+    try {
+      return await fetchFn(url, Object.assign({ redirect: 'manual', signal: AbortSignal.timeout(FB_TIMEOUT_MS) }, init));
+    } catch (err) {
+      const code = (err && err.cause && err.cause.code) || (err && err.code) || '';
+      console.error('[firebase] could not reach Google' + (code ? ' (' + code + ')' : '') + ': ' + String((err && err.cause && err.cause.message) || (err && err.message) || err).slice(0, 200));
+      throw new HttpError(502, 'auth_unreachable', "Couldn't reach Firebase. Check the server's internet connection and try again.");
+    }
+  }
+  async function fbJson(resp, maxChars) {
+    try { return JSON.parse(await readTextBounded(resp, FB_TIMEOUT_MS, maxChars || 400000)); } catch { return null; }
+  }
+  function jwtClaims(token) {
+    try { return JSON.parse(Buffer.from(String(token).split('.')[1] || '', 'base64url').toString('utf8')); } catch { return null; }
+  }
+  const BAD_LOGIN = 'That email or password is not correct.';
+  const NOT_APPROVED = 'This email is not approved for this site. Ask the owner to add it.';
+  const NOT_VERIFIED = 'Check your email for a verification link from Firebase, open it, then sign in. Look in spam too.';
+  // Asks Firebase to email a verification link. Best effort: a failure here must not block anything else.
+  async function sendVerifyEmail(idToken) {
+    try {
+      const resp = await fbFetch('https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=' + encodeURIComponent(fb.apiKey), {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestType: 'VERIFY_EMAIL', idToken }),
+      });
+      if (!resp.ok) console.error('[firebase] could not send the verification email: ' + resp.status);
+      await fbJson(resp, 20000);
+    } catch (e) { /* already logged */ }
+  }
+  async function isEmailVerified(idToken) {
+    const resp = await fbFetch('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + encodeURIComponent(fb.apiKey), {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ idToken }),
+    });
+    const j = await fbJson(resp, 100000);
+    if (!resp.ok || !j || !Array.isArray(j.users) || !j.users[0]) throw new HttpError(502, 'auth_failed', 'Firebase could not sign you in right now. Try again in a moment.');
+    return j.users[0].emailVerified === true;
+  }
+  async function firebaseSignIn(email, password) {
+    const resp = await fbFetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + encodeURIComponent(fb.apiKey), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email, password, returnSecureToken: true }),
+    });
+    const j = await fbJson(resp, 100000);
+    if (resp.ok && j && typeof j.idToken === 'string' && typeof j.refreshToken === 'string' && typeof j.localId === 'string') return j;
+    const msg = String((j && j.error && j.error.message) || '');
+    const word = msg.split(/[\s:]/)[0];
+    console.error(`[firebase] sign-in was refused: ${resp.status} ${msg.slice(0, 120)}`);
+    if (['INVALID_LOGIN_CREDENTIALS', 'EMAIL_NOT_FOUND', 'INVALID_PASSWORD', 'INVALID_EMAIL', 'MISSING_PASSWORD', 'MISSING_EMAIL'].includes(word)) throw new HttpError(401, 'bad_login', BAD_LOGIN);
+    if (word === 'USER_DISABLED') throw new HttpError(403, 'account_disabled', 'This account has been disabled.');
+    if (word === 'TOO_MANY_ATTEMPTS_TRY_LATER') throw new HttpError(429, 'rate_limited', 'Too many attempts. Try again later.');
+    if (word === 'OPERATION_NOT_ALLOWED') throw new HttpError(503, 'auth_not_enabled', 'Email and password sign-in is turned off in the Firebase project.');
+    if (/API key|API_KEY|referer|referrer/i.test(msg)) throw new HttpError(502, 'auth_config', "Firebase rejected the server's API key. The owner needs to check FIREBASE_API_KEY.");
+    throw new HttpError(502, 'auth_failed', 'Firebase could not sign you in right now. Try again in a moment.');
+  }
+  // Returns { token, exp, refresh }, or null when Firebase says the sign-in is over (account disabled or deleted, token revoked).
+  function refreshIdToken(sess) {
+    let p = refreshing.get(sess.u);
+    if (p) return p;
+    p = (async () => {
+      const resp = await fbFetch('https://securetoken.googleapis.com/v1/token?key=' + encodeURIComponent(fb.apiKey), {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(sess.r),
+      });
+      const j = await fbJson(resp, 100000);
+      if (resp.ok && j && typeof j.id_token === 'string' && j.id_token && (!j.user_id || j.user_id === sess.u)) {
+        const entry = {
+          token: j.id_token,
+          exp: Date.now() + (parseInt(j.expires_in, 10) || 3600) * 1000,
+          refresh: typeof j.refresh_token === 'string' && j.refresh_token ? j.refresh_token : sess.r,
+        };
+        idTokens.set(sess.u, entry);
+        return entry;
+      }
+      const msg = String((j && j.error && j.error.message) || '');
+      console.error(`[firebase] token refresh was refused: ${resp.status} ${msg.slice(0, 120)}`);
+      idTokens.delete(sess.u);
+      if (resp.status >= 500 || resp.status === 429) throw new HttpError(502, 'auth_unreachable', 'Firebase could not check your sign-in right now. Try again in a moment.');
+      return null;
+    })().finally(() => refreshing.delete(sess.u));
+    refreshing.set(sess.u, p);
+    return p;
+  }
+  // The signed-in person, or null. About once an hour this asks Firebase whether the account still exists and is enabled.
+  async function userFor(req) {
+    const sess = sessionOf(req);
+    if (!sess) return null;
+    let entry = idTokens.get(sess.u);
+    if (!entry || entry.exp - Date.now() < 120000) entry = await refreshIdToken(sess);
+    if (!entry) return null;
+    return { uid: sess.u, email: sess.e, token: entry.token, sess, req };
+  }
+  const signedOutHeaders = (req) => (fbLive ? { 'Set-Cookie': fbCookie(req, null) } : {});
+  // The signed-in person (Firebase mode), or true (no Firebase), or null after answering 401.
+  async function requireUser(req, res) {
+    if (!fb) {
+      if (isAuthed(req)) return true;
+      sendError(res, 401, 'auth_required', 'Please sign in again.');
+      return null;
+    }
+    const u = await userFor(req);
+    if (!u) { sendError(res, 401, 'auth_required', 'Please sign in again.', signedOutHeaders(req)); return null; }
+    return u;
+  }
+
+  async function handleFirebaseLogin(req, res) {
+    if (!fbLive) throw new HttpError(503, 'auth_misconfigured', fb.broken);
+    const ip = clientIp(req);
+    const wait = loginLimiter.blockedFor(ip);
+    if (wait) return sendError(res, 429, 'rate_limited', `Too many attempts. Try again in ${wait} seconds.`, { 'Retry-After': String(wait) });
+    // Count the try now, before the body arrives, so many parallel connections cannot all pass the check above.
+    loginLimiter.add(ip);
+    const body = await readJson(req, 4096);
+    const email = isPlainObject(body) && typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = isPlainObject(body) && typeof body.password === 'string' ? body.password : '';
+    const refuse = async () => { await sleep(350); return sendError(res, 401, 'bad_login', BAD_LOGIN); };
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email) || !password || password.length > 512) return refuse();
+    // An email that is not on the list never reaches Firebase, so strangers cannot use the project's sign-in quota.
+    if (fb.allowed && !fb.allowed.has(email)) return sendError(res, 403, 'not_approved', NOT_APPROVED);
+    let j;
+    try { j = await firebaseSignIn(email, password); } catch (e) {
+      if (e instanceof HttpError && e.code === 'bad_login') return refuse();
+      throw e;
+    }
+    const claims = jwtClaims(j.idToken);
+    if (!claims || claims.aud !== fb.projectId) {
+      console.error('[firebase] the API key belongs to a different project than FIREBASE_PROJECT_ID');
+      throw new HttpError(502, 'auth_config', 'FIREBASE_PROJECT_ID does not match the API key. The owner needs to check both settings.');
+    }
+    const uid = j.localId;
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) throw new HttpError(502, 'auth_failed', 'Firebase sent an account id this server cannot use.');
+    const mail = String(j.email || email).trim().toLowerCase();
+    if (fb.allowed && !fb.allowed.has(mail)) return sendError(res, 403, 'not_approved', NOT_APPROVED);
+    // Only people who proved they own the address (by opening Firebase's emailed link) get in.
+    if (!(await isEmailVerified(j.idToken))) {
+      await sendVerifyEmail(j.idToken);
+      loginLimiter.reset(ip);
+      return sendError(res, 403, 'not_verified', NOT_VERIFIED);
+    }
+    loginLimiter.reset(ip);
+    idTokens.set(uid, { token: j.idToken, exp: Date.now() + (parseInt(j.expiresIn, 10) || 3600) * 1000, refresh: j.refreshToken });
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': fbCookie(req, { u: uid, e: mail, r: j.refreshToken }) });
+  }
+
+  async function handleFirebaseSignup(req, res) {
+    if (!fbLive) throw new HttpError(503, 'auth_misconfigured', fb.broken);
+    const ip = clientIp(req);
+    const wait = loginLimiter.blockedFor(ip);
+    if (wait) return sendError(res, 429, 'rate_limited', `Too many attempts. Try again in ${wait} seconds.`, { 'Retry-After': String(wait) });
+    loginLimiter.add(ip);
+    const body = await readJson(req, 4096);
+    const email = isPlainObject(body) && typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = isPlainObject(body) && typeof body.password === 'string' ? body.password : '';
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email)) return sendError(res, 400, 'bad_email', 'Enter a valid email address.');
+    // Sign-up is only ever open to emails the owner listed. With no list, nobody can sign up.
+    if (!fb.allowed) return sendError(res, 403, 'signups_closed', 'Sign-up is closed. The owner has to list approved emails first.');
+    if (!fb.allowed.has(email)) return sendError(res, 403, 'not_approved', NOT_APPROVED);
+    if (password.length < 8 || password.length > 512) return sendError(res, 400, 'weak_password', 'Use a password with at least 8 characters.');
+    const resp = await fbFetch('https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=' + encodeURIComponent(fb.apiKey), {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email, password, returnSecureToken: true }),
+    });
+    const j = await fbJson(resp, 100000);
+    if (resp.ok && j && typeof j.idToken === 'string') {
+      await sendVerifyEmail(j.idToken);
+      loginLimiter.reset(ip);
+      return sendJson(res, 200, { ok: true, verify: true });
+    }
+    const msg = String((j && j.error && j.error.message) || '');
+    const word = msg.split(/[\s:]/)[0];
+    console.error(`[firebase] sign-up was refused: ${resp.status} ${msg.slice(0, 120)}`);
+    if (word === 'EMAIL_EXISTS') return sendError(res, 409, 'account_exists', 'An account with this email already exists. Sign in instead.');
+    if (word === 'WEAK_PASSWORD') return sendError(res, 400, 'weak_password', 'Use a stronger password with at least 8 characters.');
+    if (word === 'OPERATION_NOT_ALLOWED') return sendError(res, 503, 'auth_not_enabled', 'Email and password sign-in is turned off in the Firebase project.');
+    if (word === 'TOO_MANY_ATTEMPTS_TRY_LATER') return sendError(res, 429, 'rate_limited', 'Too many attempts. Try again later.');
+    if (/API key|API_KEY|referer|referrer/i.test(msg)) return sendError(res, 502, 'auth_config', "Firebase rejected the server's API key. The owner needs to check FIREBASE_API_KEY.");
+    return sendError(res, 502, 'auth_failed', 'Firebase could not create the account right now. Try again in a moment.');
+  }
+
+  // ----- chats in Firestore -----
+  async function fsCall(user, method, rel, payload, maxChars) {
+    let token = user.token;
+    for (let attempt = 0; ; attempt++) {
+      const init = { method, headers: { authorization: 'Bearer ' + token } };
+      if (payload !== undefined) { init.headers['content-type'] = 'application/json'; init.body = JSON.stringify(payload); }
+      const resp = await fbFetch(FS_ROOT + rel, init);
+      const j = await fbJson(resp, maxChars || 400000);
+      if (resp.ok) return j || {};
+      if (resp.status === 401 && attempt === 0) {
+        idTokens.delete(user.uid);
+        const entry = await refreshIdToken(user.sess);
+        if (!entry) throw new HttpError(401, 'auth_required', 'Please sign in again.', signedOutHeaders(user.req));
+        token = entry.token;
+        continue;
+      }
+      throw fsError(resp.status, j);
+    }
+  }
+  function fsError(status, j) {
+    const e = (j && j.error) || {};
+    const st = String(e.status || '');
+    const msg = String(e.message || '').slice(0, 200);
+    console.error(`[sync] Firestore answered ${status} ${st} ${msg}`);
+    if (st === 'NOT_FOUND' && /database/i.test(msg) && /does not exist/i.test(msg)) return new HttpError(502, 'storage_missing', 'The Firestore database has not been created yet. Create it in the Firebase console, then try again.');
+    if (status === 404) return new HttpError(404, 'not_found', 'That chat was not found.');
+    if (status === 403 || st === 'PERMISSION_DENIED') return new HttpError(502, 'storage_rules', 'Firebase refused to store the chat. Check that Firestore is turned on and that the security rules from the README are published.');
+    if (status === 429 || st === 'RESOURCE_EXHAUSTED') return new HttpError(503, 'storage_quota', "Firebase's free limit for today is used up. Chats will sync again later.");
+    if (status >= 500) return new HttpError(502, 'storage_down', 'Firebase had a problem. Try again in a moment.');
+    return new HttpError(502, 'storage_error', 'Firebase could not store the chat.');
+  }
+  const fsInt = (f) => (f && f.integerValue !== undefined ? Number(f.integerValue) || 0 : 0);
+  const fsStr = (f) => (f && typeof f.stringValue === 'string' ? f.stringValue : '');
+  const chatsPath = (user) => '/users/' + encodeURIComponent(user.uid) + '/chats';
+  // Lists up to 2,000 chats (title, dates only). `truncated` tells the page not to treat a missing chat as deleted.
+  async function listChats(user) {
+    const chats = [];
+    let token = '';
+    let truncated = false;
+    for (let page = 0; ; page++) {
+      if (page >= 7) { truncated = true; break; }
+      const qs = 'pageSize=300&mask.fieldPaths=title&mask.fieldPaths=created&mask.fieldPaths=updated' + (token ? '&pageToken=' + encodeURIComponent(token) : '');
+      const j = await fsCall(user, 'GET', chatsPath(user) + '?' + qs);
+      for (const d of Array.isArray(j.documents) ? j.documents : []) {
+        const id = String(d.name || '').split('/').pop();
+        if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) continue;
+        const f = d.fields || {};
+        chats.push({ id, title: fsStr(f.title).slice(0, 80), created: fsInt(f.created), updated: fsInt(f.updated) });
+      }
+      token = typeof j.nextPageToken === 'string' ? j.nextPageToken : '';
+      if (!token) break;
+    }
+    if (chats.length > 2000) { chats.length = 2000; truncated = true; }
+    return { chats, truncated };
+  }
+  function storedChat(body, id) {
+    const chat = isPlainObject(body) ? body.chat : null;
+    if (!isPlainObject(chat) || chat.id !== id || !Array.isArray(chat.messages) || !chat.messages.length) throw bad('That chat is not valid.');
+    if (chat.messages.length > 5000) throw new HttpError(413, 'too_large', 'This chat is too long to save to your account.');
+    const data = JSON.stringify(chat);
+    if (Buffer.byteLength(data) > FS_MAX_DOC_BYTES) throw new HttpError(413, 'too_large', 'This chat is too long to save to your account. It stays on this device.');
+    const whole = (v) => (Number.isFinite(v) && v >= 0 ? String(Math.round(v)) : '0');
+    return {
+      fields: {
+        title: { stringValue: String(chat.title || 'New chat').slice(0, 80) },
+        created: { integerValue: whole(chat.created) },
+        updated: { integerValue: whole(chat.updated) },
+        data: { stringValue: data },
+      },
+    };
+  }
+  async function handleChats(req, res, p) {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const wait = syncLimiter.blockedFor(user.uid);
+    if (wait) return sendError(res, 429, 'rate_limited', `You're syncing too fast. Try again in ${wait} seconds.`, { 'Retry-After': String(wait) });
+    syncLimiter.add(user.uid);
+    const one = /^\/api\/chats\/([A-Za-z0-9_-]{1,40})$/.exec(p);
+    if (p !== '/api/chats' && !one) return sendError(res, 404, 'not_found', 'Not found.');
+    const id = one ? one[1] : '';
+    if (id && /^__.*__$/.test(id)) throw bad('That chat id cannot be used.');
+
+    if (!id) {
+      if (req.method === 'GET') return sendJson(res, 200, await listChats(user));
+      if (req.method === 'DELETE') {
+        let deleted = 0;
+        for (let round = 0; round < 10; round++) {
+          const { chats } = await listChats(user);
+          if (!chats.length) break;
+          for (let i = 0; i < chats.length; i += 200) {
+            const writes = chats.slice(i, i + 200).map((c) => ({ delete: 'projects/' + fb.projectId + '/databases/(default)/documents' + chatsPath(user) + '/' + c.id }));
+            await fsCall(user, 'POST', ':commit', { writes });
+            deleted += writes.length;
+          }
+        }
+        return sendJson(res, 200, { ok: true, deleted });
+      }
+      return sendError(res, 405, 'method_not_allowed', 'Method not allowed.', { Allow: 'GET, DELETE' });
+    }
+    if (req.method === 'GET') {
+      const j = await fsCall(user, 'GET', chatsPath(user) + '/' + id, undefined, 1500000);
+      let chat = null;
+      try { chat = JSON.parse(fsStr((j.fields || {}).data)); } catch { chat = null; }
+      if (!isPlainObject(chat)) throw new HttpError(502, 'storage_error', 'That chat could not be read from your account.');
+      return sendJson(res, 200, { chat });
+    }
+    if (req.method === 'PUT') {
+      const doc = storedChat(await readJson(req, 1200000), id);
+      await fsCall(user, 'PATCH', chatsPath(user) + '/' + id, doc);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'DELETE') {
+      await fsCall(user, 'DELETE', chatsPath(user) + '/' + id);
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendError(res, 405, 'method_not_allowed', 'Method not allowed.', { Allow: 'GET, PUT, DELETE' });
+  }
+
   // ----- body reading -----
   function readBody(req, limit) {
     return new Promise((resolve, reject) => {
@@ -983,9 +1360,11 @@ function createApp(cfg, deps) {
     res.end(body);
   }
 
-  function publicConfig(authed) {
-    const out = { appName: cfg.appName, authRequired: !!cfg.password, authed };
+  function publicConfig(authed, user) {
+    const out = { appName: cfg.appName, authRequired: !!(cfg.password || fb), authed };
+    if (fb) out.authMode = 'firebase';
     if (!authed) return out;
+    if (fb && user) { out.user = { id: user.uid, email: user.email }; out.sync = true; }
     out.demo = cfg.demo;
     out.models = cfg.models.map((m) => ({ id: m.key, name: m.name, provider: m.provider.label, vision: m.vision, contextChars: m.contextChars }));
     out.defaultModel = cfg.models[0].key;
@@ -993,7 +1372,7 @@ function createApp(cfg, deps) {
   }
 
   async function handleChat(req, res) {
-    if (!isAuthed(req)) return sendError(res, 401, 'auth_required', 'Please sign in again.');
+    if (!(await requireUser(req, res))) return;
     const ip = clientIp(req);
     const wait = chatLimiter.blockedFor(ip);
     if (wait) return sendError(res, 429, 'rate_limited', `You're sending messages too fast. Try again in ${wait} seconds.`, { 'Retry-After': String(wait) });
@@ -1069,10 +1448,22 @@ function createApp(cfg, deps) {
     const q = req.url.indexOf('?');
     const p = q === -1 ? req.url : req.url.slice(0, q);
 
+    if (p === '/api/chats' || p.indexOf('/api/chats/') === 0) {
+      if (!fb) return sendError(res, 404, 'not_found', 'Not found.');
+      if (req.method !== 'GET') {
+        const site = req.headers['sec-fetch-site'];
+        if (site && site !== 'same-origin' && site !== 'none') return sendError(res, 403, 'cross_site', 'Cross-site requests are not allowed.');
+      }
+      return handleChats(req, res, p);
+    }
     if (req.method === 'GET' || req.method === 'HEAD') {
       if (p === '/' || p === '/index.html') return servePage(req, res);
       if (p === '/healthz') return sendJson(res, 200, { ok: true });
-      if (p === '/api/config') return sendJson(res, 200, publicConfig(isAuthed(req)));
+      if (p === '/api/config') {
+        if (!fb) return sendJson(res, 200, publicConfig(isAuthed(req)));
+        const user = await userFor(req);
+        return sendJson(res, 200, publicConfig(!!user, user), user || !parseCookies(req.headers.cookie)[COOKIE_NAME] ? {} : signedOutHeaders(req));
+      }
       if (p === '/favicon.ico') { res.writeHead(204, baseHeaders); return res.end(); }
       return sendError(res, 404, 'not_found', 'Not found.');
     }
@@ -1080,7 +1471,12 @@ function createApp(cfg, deps) {
       const site = req.headers['sec-fetch-site'];
       if (site && site !== 'same-origin' && site !== 'none') return sendError(res, 403, 'cross_site', 'Cross-site requests are not allowed.');
       if (p === '/api/chat') return handleChat(req, res);
+      if (p === '/api/signup') {
+        if (!fb) return sendError(res, 404, 'not_found', 'Not found.');
+        return handleFirebaseSignup(req, res);
+      }
       if (p === '/api/login') {
+        if (fb) return handleFirebaseLogin(req, res);
         if (!cfg.password) return sendJson(res, 200, { ok: true });
         const ip = clientIp(req);
         const wait = loginLimiter.blockedFor(ip);
@@ -1096,7 +1492,14 @@ function createApp(cfg, deps) {
         loginLimiter.reset(ip);
         return sendJson(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, false) });
       }
-      if (p === '/api/logout') return sendJson(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, true) });
+      if (p === '/api/logout') {
+        if (fb) {
+          const s = sessionOf(req);
+          if (s) idTokens.delete(s.u);
+          return sendJson(res, 200, { ok: true }, { 'Set-Cookie': fbLive ? fbCookie(req, null) : '' });
+        }
+        return sendJson(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, true) });
+      }
       return sendError(res, 404, 'not_found', 'Not found.');
     }
     return sendError(res, 405, 'method_not_allowed', 'Method not allowed.', { Allow: 'GET, HEAD, POST' });
@@ -1171,15 +1574,23 @@ function printBanner(cfg, port) {
     const byProvider = cfg.providers.map((p) => `${p.label} (${cfg.models.filter((m) => m.provider === p).length})`).join(', ');
     console.log(`  Models:    ${cfg.models.length} from ${byProvider}`);
   }
-  console.log(`  Password:  ${cfg.password ? 'on' : 'off'}`);
+  if (cfg.firebase) {
+    const f = cfg.firebase;
+    const mode = f.broken ? 'Firebase is set up wrongly, so NOBODY can sign in (' + f.broken + ')'
+      : f.allowed ? 'Firebase, ' + f.allowed.size + ' approved email' + (f.allowed.size === 1 ? '' : 's')
+      : 'Firebase, any account in the project';
+    console.log('  Sign-in:   ' + mode);
+  } else {
+    console.log(`  Password:  ${cfg.password ? 'on' : 'off'}`);
+  }
   console.log(line);
   for (const w of cfg.warnings) console.log('  Note: ' + w);
-  if (!cfg.demo && !cfg.password) {
+  if (!cfg.demo && !cfg.password && !cfg.firebase) {
     console.log('  WARNING: ACCESS_PASSWORD is not set. Anyone who can open this site');
     console.log('  can chat using YOUR API key and spend your credit. Set ACCESS_PASSWORD');
     console.log("  (in .env or your host's settings) before you put this on the internet.");
   }
-  if (!cfg.demo && !cfg.password) console.log(line);
+  if (!cfg.demo && !cfg.password && !cfg.firebase) console.log(line);
   console.log('  Stop the server with Ctrl+C.\n');
 }
 
@@ -1212,4 +1623,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { createApp, buildConfig, parseDotEnv, parseModelList, validateChatBody, readSse, scrub, PRESETS, DEFAULT_SYSTEM_PROMPT };
+module.exports = { createApp, buildConfig, parseEmailList, parseFirebase, parseDotEnv, parseModelList, validateChatBody, readSse, scrub, PRESETS, DEFAULT_SYSTEM_PROMPT };

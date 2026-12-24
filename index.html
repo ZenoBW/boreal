@@ -454,6 +454,8 @@ textarea.plain:focus, input.plain:focus { border-color: var(--accent); }
 .gate-card { width: 100%; max-width: 22rem; display: grid; gap: 14px; }
 .gate-card .brand { padding: 0; font-size: 1.4rem; }
 .gate-card h1 { margin: 0; font-size: 1.05rem; font-weight: 600; color: var(--dim); }
+.gate-note { margin: 0; color: var(--dim); font-size: 0.92rem; }
+.gate-note:empty { display: none; }
 .gate-err { min-height: 1.3em; margin: 0; color: var(--danger); font-size: 0.92rem; }
 .gate form { display: grid; gap: 12px; }
 
@@ -600,11 +602,14 @@ textarea.plain:focus, input.plain:focus { border-color: var(--accent); }
   <div class="gate-card">
     <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><span id="gateBrand">Boreal</span></div>
     <h1 id="gateTitle">Sign in to continue</h1>
-    <form id="gateForm" autocomplete="off">
+    <form id="gateForm">
+      <input class="plain" id="gateEmail" type="email" placeholder="Email" aria-label="Email" autocomplete="username" autocapitalize="none" spellcheck="false" hidden>
       <input class="plain" id="gatePw" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+      <p class="gate-note" id="gateNote" role="status"></p>
       <p class="gate-err" id="gateErr" role="alert"></p>
       <button class="btn primary" id="gateGo" type="submit">Sign in</button>
     </form>
+    <button class="btn" id="gateSwitch" type="button" hidden>Create account</button>
     <button class="btn" id="gateRetry" type="button" hidden>Try again</button>
   </div>
 </div>
@@ -2165,15 +2170,26 @@ const standalone = {
     try { return await res.json(); } catch (e) { throw { code: 'bad_response', message: 'The server sent something this page cannot read.' }; }
   },
 
-  async login(password) {
+  async login(password, email) {
     let res;
     try {
-      res = await fetch('/api/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+      res = await fetch('/api/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(email ? { email, password } : { password }) });
     } catch (e) { throw { code: 'network', message: "Can't reach the server. Check your connection." }; }
     if (res.ok) return true;
     let msg = 'Sign-in failed (' + res.status + ').';
     try { const j = await res.json(); if (j && j.error && j.error.message) msg = j.error.message; } catch (e) { /* keep default */ }
     throw { code: res.status === 401 ? 'bad_password' : 'login_failed', message: msg };
+  },
+
+  async signup(password, email) {
+    let res;
+    try {
+      res = await fetch('/api/signup', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+    } catch (e) { throw { code: 'network', message: "Can't reach the server. Check your connection." }; }
+    if (res.ok) return true;
+    let msg = 'Could not create the account (' + res.status + ').';
+    try { const j = await res.json(); if (j && j.error && j.error.message) msg = j.error.message; } catch (e) { /* keep default */ }
+    throw { code: 'signup_failed', message: msg };
   },
 
   async logout() {
@@ -2483,6 +2499,7 @@ function saveChatNow(chat) {
   const ok2 = saveIndex();
   searchIdx.delete(chat.id);
   if (!ok || !ok2) warnStorage();
+  syncQueue(chat.id);
 }
 const pendingSaves = new Map();
 function saveChatSoon(chat) {
@@ -2493,7 +2510,7 @@ function saveChatSoon(chat) {
 function flushSaves() { for (const d of pendingSaves.values()) d.flush(); }
 const attIdsOf = (chat) => { const ids = []; for (const m of chat.messages) for (const a of m.atts || []) ids.push(a.id); return ids; };
 
-async function removeChat(id) {
+async function removeChat(id, fromSync) {
   const chat = loadChat(id) || state.chats.get(id);
   const s = state.streams.get(id);
   if (s) s.ac.abort();
@@ -2506,6 +2523,7 @@ async function removeChat(id) {
   state.chats.delete(id);
   state.drafts.delete(id);
   searchIdx.delete(id);
+  if (!fromSync) syncDeleted(id);
   if (chat) await blobs.del(attIdsOf(chat));
 }
 async function removeAllChats() {
@@ -2519,6 +2537,7 @@ async function removeAllChats() {
   state.chats.clear();
   state.drafts.clear();
   searchIdx.clear();
+  syncDeletedAll();
   await blobs.clear();
 }
 
@@ -2648,6 +2667,262 @@ function chatToMarkdown(chat) {
     if (m.content) lines.push(m.content, '');
   }
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').replace(/\s+$/, '') + '\n';
+}
+
+/* 05b-sync.js */
+/* ---------------------------------------------------------------------------
+ * Sync: keeps each chat in the signed-in person's account (Firebase sign-in only).
+ * This browser's storage stays the main copy. The account is a second copy, so the page works offline.
+ * Not synced: attachments (images and files) and settings.
+ * ------------------------------------------------------------------------- */
+const SYNC_KEY = 'boreal.sync';
+const sync = {
+  on: false, uid: '', email: '', rec: null, authLost: false,
+  queue: new Set(), timer: 0, failures: 0, pullFail: 0, lastWarn: 0,
+  tooBig: new Map(), chain: Promise.resolve(), started: false, lastPull: 0,
+};
+const syncWhere = () => (sync.on ? 'this browser and your account' : 'this browser');
+function syncHelpText() {
+  if (sync.on) return 'Chats are saved to your account (' + sync.email + ') and kept in this browser. Attachments stay on this device.';
+  return store.persistent ? 'Chats are saved in this browser only.' : "Chats can't be saved in this browser, so they disappear when you close the tab.";
+}
+function syncLoadRec() {
+  const r = store.json(SYNC_KEY, null);
+  const o = { owner: '', synced: Object.create(null), dels: [], delAll: false };
+  if (r && typeof r === 'object') {
+    if (typeof r.owner === 'string') o.owner = r.owner.slice(0, 200);
+    if (r.synced && typeof r.synced === 'object') for (const k of Object.keys(r.synced)) if (ID_RE.test(k) && Number.isFinite(r.synced[k])) o.synced[k] = r.synced[k];
+    if (Array.isArray(r.dels)) o.dels = r.dels.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, 500);
+    o.delAll = r.delAll === true;
+  }
+  return o;
+}
+function syncSaveRec() { store.setJson(SYNC_KEY, sync.rec); }
+
+// Runs before the chats are loaded. A different account on the same browser never sees the earlier person's chats.
+function syncInit(cfg) {
+  sync.on = false;
+  if (MODE === 'artifact' || !cfg || !cfg.sync || !cfg.user || typeof cfg.user.id !== 'string' || !cfg.user.id) return;
+  sync.uid = cfg.user.id;
+  sync.email = String(cfg.user.email || '');
+  sync.authLost = false;
+  sync.rec = syncLoadRec();
+  if (sync.rec.owner && sync.rec.owner !== sync.uid) {
+    for (const k of store.keys('boreal.chat.')) store.remove(k);
+    store.remove(KEY.index);
+    store.remove(KEY.settings);
+    store.remove(SYNC_KEY);
+    try { sessionStorage.removeItem('boreal.active'); } catch (e) { /* ignore */ }
+    blobs.clear().catch(() => {});
+    sync.rec = syncLoadRec();
+    loadSettings(); applyTheme(); applySize();
+  }
+  sync.rec.owner = sync.uid;
+  syncSaveRec();
+  sync.on = true;
+}
+const syncUidChanged = (cfg) => !!cfg && !!cfg.sync && !!cfg.user && cfg.user.id !== sync.uid;
+
+function syncWarn(msg) {
+  if (Date.now() - sync.lastWarn < 60000) return;
+  sync.lastWarn = Date.now();
+  toast(msg, 'error', 8000);
+}
+function syncAuthLost() {
+  if (sync.authLost) return;
+  sync.authLost = true;
+  sessionExpired();
+}
+async function syncApi(method, path, body) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method, credentials: 'same-origin', cache: 'no-store',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined,
+    });
+  } catch (e) { return { status: 0, json: null }; }
+  let json = null;
+  try { json = await res.json(); } catch (e) { /* no body */ }
+  return { status: res.status, json };
+}
+function syncFailed(r) {
+  const err = r.json && r.json.error;
+  const code = err && err.code;
+  if (code === 'storage_rules' || code === 'storage_missing' || code === 'storage_quota') { syncWarn(err.message); return; }
+  sync.failures++;
+  if (sync.failures >= 3) syncWarn("Couldn't save your chats to your account. They are safe in this browser and will sync when it works again.");
+}
+const syncRun = (fn) => { const p = sync.chain.then(fn, fn).catch(() => {}); sync.chain = p; return p; };
+
+// ----- sending local changes -----
+function syncKick(ms) {
+  if (!sync.on) return;
+  clearTimeout(sync.timer);
+  sync.timer = setTimeout(syncFlushQueue, ms);
+}
+function syncQueue(id) {
+  if (!sync.on) return;
+  sync.queue.add(id);
+  syncKick(3000);
+}
+function syncDeleted(id) {
+  if (!sync.on) return;
+  sync.queue.delete(id);
+  delete sync.rec.synced[id];
+  if (sync.rec.dels.indexOf(id) === -1) sync.rec.dels.push(id);
+  syncSaveRec();
+  syncKick(400);
+}
+function syncDeletedAll() {
+  if (!sync.on) return;
+  sync.queue.clear();
+  sync.rec.delAll = true;
+  sync.rec.dels = [];
+  sync.rec.synced = Object.create(null);
+  syncSaveRec();
+  syncKick(300);
+}
+async function syncFlushDeletes() {
+  if (sync.rec.delAll) {
+    const r = await syncApi('DELETE', '/api/chats');
+    if (r.status === 200) { sync.rec.delAll = false; syncSaveRec(); }
+    else { if (r.status === 401) syncAuthLost(); else syncFailed(r); return false; }
+  }
+  for (const id of sync.rec.dels.slice()) {
+    const r = await syncApi('DELETE', '/api/chats/' + id);
+    if (r.status === 200 || r.status === 404) { sync.rec.dels = sync.rec.dels.filter((x) => x !== id); syncSaveRec(); }
+    else { if (r.status === 401) syncAuthLost(); else syncFailed(r); return false; }
+  }
+  return true;
+}
+async function syncPushOne(id) {
+  const chat = state.chats.get(id) || loadChat(id);
+  if (!chat || chat.deleted || !chat.messages.length) return 'skip';
+  if (sync.tooBig.get(id) === chat.updated) return 'skip';
+  const sent = chat.updated;
+  const r = await syncApi('PUT', '/api/chats/' + id, { chat: serializeChat(chat) });
+  if (r.status === 200) { if (!chat.deleted) { sync.rec.synced[id] = sent; syncSaveRec(); } sync.failures = 0; return 'ok'; }
+  if (r.status === 401) { syncAuthLost(); return 'auth'; }
+  if (r.status === 413 || r.status === 400) {
+    sync.tooBig.set(id, sent);
+    syncWarn('A chat is too long to save to your account. It stays on this device.');
+    return 'skip';
+  }
+  syncFailed(r);
+  return 'retry';
+}
+function syncFlushQueue() {
+  return syncRun(async () => {
+    if (!sync.on || sync.authLost) return;
+    if (!(await syncFlushDeletes())) { if (!sync.authLost) syncKick(Math.min(60000, 5000 * Math.pow(2, Math.min(sync.failures, 4)))); return; }
+    let again = false;
+    for (const id of Array.from(sync.queue)) {
+      if (state.streams.has(id)) { again = true; continue; }
+      sync.queue.delete(id);
+      const r = await syncPushOne(id);
+      if (r === 'auth') return;
+      if (r === 'retry') { sync.queue.add(id); again = true; }
+    }
+    if (again) syncKick(sync.failures ? Math.min(60000, 5000 * Math.pow(2, Math.min(sync.failures, 4))) : 3000);
+  });
+}
+// Used when signing out: waits (at most 5 seconds) for pending changes to reach the account.
+async function syncFlush() {
+  if (!sync.on || sync.authLost) return;
+  clearTimeout(sync.timer);
+  await Promise.race([syncFlushQueue(), sleep(5000)]);
+}
+
+// ----- getting changes from the account -----
+async function syncDownload(id, remoteUpdated) {
+  const before = state.index.find((x) => x.id === id);
+  const beforeU = before ? before.updated : -1;
+  const r = await syncApi('GET', '/api/chats/' + id);
+  if (r.status === 401) { syncAuthLost(); return false; }
+  const c = r.status === 200 && r.json ? r.json.chat : null;
+  if (!c || typeof c !== 'object' || c.id !== id || !Array.isArray(c.messages) || !c.messages.length) return false;
+  const now = state.index.find((x) => x.id === id);
+  // The person kept typing while this was downloading: their version wins.
+  if ((now ? now.updated : -1) !== beforeU || sync.queue.has(id) || state.streams.has(id)) return false;
+  const obj = {
+    id, title: String(c.title || 'New chat').slice(0, LIMITS.title), created: num(c.created, 0), updated: num(c.updated, remoteUpdated),
+    model: typeof c.model === 'string' ? c.model : '', autoTitle: c.autoTitle !== false, messages: c.messages.slice(0, 5000),
+  };
+  if (!store.setJson(KEY.chat(id), obj)) warnStorage();
+  state.chats.delete(id);
+  upsertIndex(obj);
+  saveIndex();
+  searchIdx.delete(id);
+  sync.rec.synced[id] = obj.updated;
+  syncSaveRec();
+  return true;
+}
+function syncPull() {
+  return syncRun(async () => {
+    if (!sync.on || sync.authLost) return;
+    if (sync.rec.delAll || sync.rec.dels.length) { await syncFlushDeletes(); if (sync.rec.delAll || sync.rec.dels.length) return; }
+    sync.lastPull = Date.now();
+    const r = await syncApi('GET', '/api/chats');
+    if (r.status === 401) { syncAuthLost(); return; }
+    if (r.status !== 200 || !r.json || !Array.isArray(r.json.chats)) {
+      const err = r.json && r.json.error;
+      if (err && /^storage_(rules|missing|quota)$/.test(err.code)) syncWarn(err.message);
+      else if (++sync.pullFail >= 3) syncWarn("Couldn't reach your account to load your chats. They are safe in this browser and will sync when it works again.");
+      return;
+    }
+    sync.pullFail = 0;
+    const truncated = !!r.json.truncated;
+    const remote = new Map();
+    for (const c of r.json.chats) if (c && typeof c.id === 'string' && ID_RE.test(c.id)) remote.set(c.id, num(c.updated, 0));
+    let changed = false;
+    let activeChanged = false;
+    let downloads = 0;
+    let more = false;
+    for (const [id, ru] of remote) {
+      const e = state.index.find((x) => x.id === id);
+      const local = e ? e.updated : -1;
+      const busy = sync.queue.has(id) || state.streams.has(id);
+      if (ru > local) {
+        if (busy) continue;
+        if (downloads >= 40) { more = true; continue; }
+        downloads++;
+        if (await syncDownload(id, ru)) { changed = true; if (id === state.activeId) { activeChanged = true; loadChat(id); } }
+      } else if (ru === local) {
+        if (!busy) { sync.rec.synced[id] = ru; }
+      } else if (!busy && sync.rec.synced[id] !== local && !sync.tooBig.has(id)) {
+        sync.queue.add(id);
+      }
+    }
+    syncSaveRec();
+    // Chats this browser has that the account does not: deleted on another device, or never uploaded.
+    for (const e of state.index.slice()) {
+      if (remote.has(e.id) || state.streams.has(e.id) || sync.queue.has(e.id)) continue;
+      const known = sync.rec.synced[e.id];
+      // A cut-off list is never trusted as proof of deletion. Edits made here since the last sync are kept and uploaded again.
+      if (known !== undefined && e.updated <= known && !truncated) {
+        await removeChat(e.id, true);
+        changed = true;
+        if (e.id === state.activeId) { state.activeId = null; activeChanged = 'gone'; }
+      } else if (!sync.tooBig.has(e.id)) sync.queue.add(e.id);
+    }
+    if (activeChanged === 'gone') newChat();
+    else if (changed) { renderSidebar(); if (activeChanged) { renderThread(); updateSendState(); updateDocTitle(); } }
+    else if (!changed) { /* nothing new */ }
+    if (sync.queue.size) syncKick(1500);
+    if (more) setTimeout(syncPull, 1500);
+  });
+}
+function syncStart() {
+  if (!sync.on || sync.started) return;
+  sync.started = true;
+  syncPull();
+  // Every chat in the list counts as one read against Firebase's free daily allowance, so checks are spaced out.
+  setInterval(() => { if (!document.hidden) syncPull(); }, 300000);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { if (sync.queue.size || sync.rec.dels.length || sync.rec.delAll) { clearTimeout(sync.timer); syncFlushQueue(); } } else if (Date.now() - sync.lastPull > 60000) syncPull(); });
+  window.addEventListener('online', () => { syncKick(500); syncPull(); });
+  window.addEventListener('pagehide', () => { if (sync.queue.size) { clearTimeout(sync.timer); syncFlushQueue(); } });
 }
 
 /* 06-ui.js */
@@ -2914,7 +3189,7 @@ function openSettings() {
   byId('instrCount').textContent = s.instructions.length + ' / ' + LIMITS.instructions;
   byId('fTheme').hidden = MODE === 'artifact';
   byId('signOut').hidden = !(MODE === 'standalone' && state.cfg && state.cfg.authRequired);
-  byId('dataHelp').textContent = store.persistent ? 'Chats are saved in this browser only.' : "Chats can't be saved in this browser, so they disappear when you close the tab.";
+  byId('dataHelp').textContent = syncHelpText();
   showDialog(els.settings);
 }
 function wireSettings() {
@@ -2937,7 +3212,7 @@ function wireSettings() {
   els.settings.addEventListener('close', () => saveSettings.flush());
   els.settings.addEventListener('click', (ev) => { if (ev.target === els.settings) hideDialog(els.settings); });
   byId('clearAll').addEventListener('click', async () => {
-    const ok = await confirmDialog({ title: 'Delete all chats?', text: 'Every chat and attachment stored in this browser will be removed. This can\'t be undone.', action: 'Delete all' });
+    const ok = await confirmDialog({ title: 'Delete all chats?', text: 'Every chat and attachment stored in ' + syncWhere() + ' will be removed. This can\'t be undone.', action: 'Delete all' });
     if (!ok) return;
     await removeAllChats();
     hideDialog(els.settings);
@@ -2945,7 +3220,7 @@ function wireSettings() {
     newChat();
     toast('All chats deleted.');
   });
-  byId('signOut').addEventListener('click', async () => { await standalone.logout(); location.reload(); });
+  byId('signOut').addEventListener('click', async () => { flushSaves(); await syncFlush(); await standalone.logout(); location.reload(); });
 }
 
 // ----- composer: text, attachments, send button -----
@@ -3326,7 +3601,7 @@ function openChat(id) {
 async function deleteChatFlow(id) {
   const e = state.index.find((x) => x.id === id);
   if (!e) return;
-  const ok = await confirmDialog({ title: 'Delete this chat?', text: '"' + e.title + '" will be removed from this browser. This can\'t be undone.', action: 'Delete' });
+  const ok = await confirmDialog({ title: 'Delete this chat?', text: '"' + e.title + '" will be removed from ' + syncWhere() + '. This can\'t be undone.', action: 'Delete' });
   if (!ok) return;
   const wasActive = id === state.activeId;
   await removeChat(id);
@@ -3534,6 +3809,18 @@ function setModels(cfg) {
 }
 
 // ----- sign-in / error gate -----
+let gateMode = 'in';
+function setGateMode(mode) {
+  gateMode = mode;
+  const up = mode === 'up';
+  byId('gateTitle').textContent = up ? 'Create your account' : 'Sign in to continue';
+  byId('gateGo').textContent = up ? 'Create account' : 'Sign in';
+  byId('gateSwitch').textContent = up ? 'I already have an account' : 'Create account';
+  byId('gatePw').autocomplete = up ? 'new-password' : 'current-password';
+  byId('gatePw').placeholder = up ? 'Password (8 or more characters)' : 'Password';
+  byId('gateNote').textContent = '';
+  byId('gateErr').textContent = '';
+}
 function showGate(kind, message) {
   const login = kind === 'login';
   closePop(false);
@@ -3544,7 +3831,12 @@ function showGate(kind, message) {
   byId('gateRetry').hidden = login;
   byId('gateTitle').textContent = login ? 'Sign in to continue' : (message || 'Something is not working.');
   byId('gateErr').textContent = login ? (message || '') : '';
-  if (login) { byId('gatePw').value = ''; byId('gatePw').focus(); } else byId('gateRetry').focus();
+  const withEmail = login && !!state.cfg && state.cfg.authMode === 'firebase';
+  byId('gateEmail').hidden = !withEmail;
+  byId('gateSwitch').hidden = !withEmail;
+  if (login && gateMode !== 'in') setGateMode('in');
+  if (login) byId('gateErr').textContent = message || '';
+  if (login) { byId('gatePw').value = ''; (withEmail && !byId('gateEmail').value ? byId('gateEmail') : byId('gatePw')).focus(); } else byId('gateRetry').focus();
 }
 function hideGate() { els.gate.hidden = true; els.app.inert = false; }
 function sessionExpired() { showGate('login', 'Your session expired. Sign in again.'); }
@@ -3564,9 +3856,16 @@ async function loadConfigAndStart() {
 
 function start() {
   hideGate();
-  if (started) { updateModelLabel(); updateSendState(); return; }
+  if (started) {
+    // Signed in again after the session ran out. Another account means starting over with that person's own chats.
+    if (MODE !== 'artifact' && syncUidChanged(state.cfg)) { location.reload(); return; }
+    sync.authLost = false;
+    updateModelLabel(); updateSendState(); syncPull();
+    return;
+  }
   started = true;
   setModels(state.cfg);
+  syncInit(state.cfg);
   loadIndex();
   if (!store.persistent) toast("This browser isn't letting the page save chats, so they will disappear when you close the tab.", 'error', 8000);
   let restored = false;
@@ -3580,6 +3879,7 @@ function start() {
     state.activeId = chat.id;
   }
   renderAll();
+  syncStart();
   // A framed page may not move focus before the person has touched it (the viewer blocks and logs it).
   if (!isNarrow() && MODE !== 'artifact') els.input.focus({ preventScroll: true });
 }
@@ -3687,12 +3987,22 @@ function wireEvents() {
   byId('gateForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const pw = byId('gatePw').value;
-    if (!pw) return;
+    const email = state.cfg && state.cfg.authMode === 'firebase' ? byId('gateEmail').value.trim() : '';
+    if (!pw || (state.cfg && state.cfg.authMode === 'firebase' && !email)) return;
     const go = byId('gateGo');
     go.disabled = true;
     byId('gateErr').textContent = '';
+    byId('gateNote').textContent = '';
     try {
-      await standalone.login(pw);
+      if (gateMode === 'up') {
+        await standalone.signup(pw, email);
+        setGateMode('in');
+        byId('gatePw').value = '';
+        byId('gateNote').textContent = 'We sent a verification link to ' + email + '. Open it, then sign in here. Check spam too.';
+        byId('gatePw').focus();
+        return;
+      }
+      await standalone.login(pw, email);
       byId('gatePw').value = '';
       await loadConfigAndStart();
     } catch (e) {
@@ -3700,6 +4010,7 @@ function wireEvents() {
       byId('gatePw').select();
     } finally { go.disabled = false; }
   });
+  byId('gateSwitch').addEventListener('click', () => { setGateMode(gateMode === 'in' ? 'up' : 'in'); byId('gateEmail').focus(); });
   byId('gateRetry').addEventListener('click', loadConfigAndStart);
   wireSettings();
 }
