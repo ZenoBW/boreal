@@ -1193,6 +1193,29 @@ function createApp(cfg, deps) {
     return sendError(res, 502, 'auth_failed', 'Firebase could not create the account right now. Try again in a moment.');
   }
 
+  async function handleFirebaseReset(req, res) {
+    if (!fbLive) throw new HttpError(503, 'auth_misconfigured', fb.broken);
+    const ip = clientIp(req);
+    const wait = loginLimiter.blockedFor(ip);
+    if (wait) return sendError(res, 429, 'rate_limited', `Too many attempts. Try again in ${wait} seconds.`, { 'Retry-After': String(wait) });
+    loginLimiter.add(ip);
+    const body = await readJson(req, 4096);
+    const email = isPlainObject(body) && typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    // The answer is the same whether or not the account exists or is approved, so nobody can use this to find out.
+    const done = () => sendJson(res, 200, { ok: true });
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email)) return done();
+    if (fb.allowed && !fb.allowed.has(email)) return done();
+    try {
+      const resp = await fbFetch('https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=' + encodeURIComponent(fb.apiKey), {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestType: 'PASSWORD_RESET', email }),
+      });
+      const j = await fbJson(resp, 100000);
+      if (!resp.ok) console.error('[firebase] could not send the reset email: ' + resp.status + ' ' + JSON.stringify((j && j.error && j.error.message) || '').slice(0, 120));
+    } catch (e) { /* already logged by fbFetch; the answer stays the same either way */ }
+    return done();
+  }
+
   // ----- chats in Firestore -----
   async function fsCall(user, method, rel, payload, maxChars) {
     let token = user.token;
@@ -1474,6 +1497,10 @@ function createApp(cfg, deps) {
       if (p === '/api/signup') {
         if (!fb) return sendError(res, 404, 'not_found', 'Not found.');
         return handleFirebaseSignup(req, res);
+      }
+      if (p === '/api/reset-password') {
+        if (!fb) return sendError(res, 404, 'not_found', 'Not found.');
+        return handleFirebaseReset(req, res);
       }
       if (p === '/api/login') {
         if (fb) return handleFirebaseLogin(req, res);

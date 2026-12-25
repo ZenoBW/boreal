@@ -458,6 +458,8 @@ textarea.plain:focus, input.plain:focus { border-color: var(--accent); }
 .gate-note:empty { display: none; }
 .gate-err { min-height: 1.3em; margin: 0; color: var(--danger); font-size: 0.92rem; }
 .gate form { display: grid; gap: 12px; }
+.link-btn { justify-self: start; background: none; border: none; padding: 0; margin: -4px 0; color: var(--accent); font-size: 0.88rem; cursor: pointer; text-decoration: underline; }
+.link-btn:hover, .link-btn:focus-visible { color: var(--fg); }
 
 /* ---------- narrow screens: sidebar becomes a drawer ---------- */
 @media (max-width: 859px) {
@@ -607,6 +609,7 @@ textarea.plain:focus, input.plain:focus { border-color: var(--accent); }
       <input class="plain" id="gatePw" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
       <p class="gate-note" id="gateNote" role="status"></p>
       <p class="gate-err" id="gateErr" role="alert"></p>
+      <button class="link-btn" id="gateForgot" type="button" hidden>Forgot password?</button>
       <button class="btn primary" id="gateGo" type="submit">Sign in</button>
     </form>
     <button class="btn" id="gateSwitch" type="button" hidden>Create account</button>
@@ -2190,6 +2193,12 @@ const standalone = {
     let msg = 'Could not create the account (' + res.status + ').';
     try { const j = await res.json(); if (j && j.error && j.error.message) msg = j.error.message; } catch (e) { /* keep default */ }
     throw { code: 'signup_failed', message: msg };
+  },
+
+  async resetPassword(email) {
+    try {
+      await fetch('/api/reset-password', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email }) });
+    } catch (e) { /* the gate shows the same message either way */ }
   },
 
   async logout() {
@@ -3813,9 +3822,14 @@ let gateMode = 'in';
 function setGateMode(mode) {
   gateMode = mode;
   const up = mode === 'up';
-  byId('gateTitle').textContent = up ? 'Create your account' : 'Sign in to continue';
-  byId('gateGo').textContent = up ? 'Create account' : 'Sign in';
+  const reset = mode === 'reset';
+  byId('gateTitle').textContent = reset ? 'Reset your password' : up ? 'Create your account' : 'Sign in to continue';
+  byId('gateGo').textContent = reset ? 'Send reset link' : up ? 'Create account' : 'Sign in';
+  byId('gateSwitch').hidden = reset || !(state.cfg && state.cfg.authMode === 'firebase');
   byId('gateSwitch').textContent = up ? 'I already have an account' : 'Create account';
+  byId('gateForgot').hidden = mode !== 'in';
+  byId('gatePw').hidden = reset;
+  byId('gatePw').required = !reset;
   byId('gatePw').autocomplete = up ? 'new-password' : 'current-password';
   byId('gatePw').placeholder = up ? 'Password (8 or more characters)' : 'Password';
   byId('gateNote').textContent = '';
@@ -3834,6 +3848,7 @@ function showGate(kind, message) {
   const withEmail = login && !!state.cfg && state.cfg.authMode === 'firebase';
   byId('gateEmail').hidden = !withEmail;
   byId('gateSwitch').hidden = !withEmail;
+  byId('gateForgot').hidden = !withEmail;
   if (login && gateMode !== 'in') setGateMode('in');
   if (login) byId('gateErr').textContent = message || '';
   if (login) { byId('gatePw').value = ''; (withEmail && !byId('gateEmail').value ? byId('gateEmail') : byId('gatePw')).focus(); } else byId('gateRetry').focus();
@@ -3988,12 +4003,20 @@ function wireEvents() {
     ev.preventDefault();
     const pw = byId('gatePw').value;
     const email = state.cfg && state.cfg.authMode === 'firebase' ? byId('gateEmail').value.trim() : '';
-    if (!pw || (state.cfg && state.cfg.authMode === 'firebase' && !email)) return;
+    if (gateMode === 'reset') { if (!email) return; } else if (!pw || (state.cfg && state.cfg.authMode === 'firebase' && !email)) return;
     const go = byId('gateGo');
     go.disabled = true;
     byId('gateErr').textContent = '';
     byId('gateNote').textContent = '';
     try {
+      if (gateMode === 'reset') {
+        await standalone.resetPassword(email);
+        setGateMode('in');
+        byId('gateEmail').value = email;
+        byId('gateNote').textContent = 'If ' + email + ' has an account, a reset link is on its way. Open it, then sign in with the new password. Check spam too.';
+        byId('gatePw').focus();
+        return;
+      }
       if (gateMode === 'up') {
         await standalone.signup(pw, email);
         setGateMode('in');
@@ -4011,6 +4034,7 @@ function wireEvents() {
     } finally { go.disabled = false; }
   });
   byId('gateSwitch').addEventListener('click', () => { setGateMode(gateMode === 'in' ? 'up' : 'in'); byId('gateEmail').focus(); });
+  byId('gateForgot').addEventListener('click', () => { setGateMode('reset'); byId('gateEmail').focus(); });
   byId('gateRetry').addEventListener('click', loadConfigAndStart);
   wireSettings();
 }
