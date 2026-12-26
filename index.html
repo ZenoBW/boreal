@@ -28,9 +28,9 @@
   --text: #e3efea;
   --dim: #9bb1a9;
   --faint: #83988f;
-  --accent: #7fe0c4;
-  --accent-ink: #04201a;
-  --accent-soft: rgba(127, 224, 196, 0.13);
+  --accent: #e3ad57;
+  --accent-ink: #241404;
+  --accent-soft: rgba(227, 173, 87, 0.13);
   --user-bg: #16302a;
   --code-bg: #0b1613;
   --code-head: #0f1d19;
@@ -40,12 +40,12 @@
   --scrim: rgba(3, 8, 7, 0.62);
   --shadow: 0 14px 44px rgba(0, 0, 0, 0.45);
   --lift: 0 6px 26px rgba(0, 0, 0, 0.18);
-  --aurora-1: rgba(106, 242, 176, 0.2);
-  --aurora-2: rgba(54, 214, 208, 0.16);
-  --aurora-3: rgba(143, 124, 255, 0.17);
-  --mark-a: #6af2b0;
-  --mark-b: #36d6d0;
-  --mark-c: #8f7cff;
+  --aurora-1: rgba(227, 173, 87, 0.1);
+  --aurora-2: rgba(58, 140, 130, 0.09);
+  --aurora-3: rgba(117, 92, 148, 0.08);
+  --mark-a: #f0c87d;
+  --mark-b: #e3ad57;
+  --mark-c: #a9752c;
 
   --tk-c: #7f988e;
   --tk-s: #9be7b0;
@@ -83,9 +83,9 @@
       --text: #0f1f1a;
       --dim: #46605a;
       --faint: #546c64;
-      --accent: #0a7662;
+      --accent: #8a5a12;
       --accent-ink: #ffffff;
-      --accent-soft: rgba(10, 118, 98, 0.1);
+      --accent-soft: rgba(138, 90, 18, 0.1);
       --user-bg: #e0eee9;
       --code-bg: #eaf2ef;
       --code-head: #e0ebe7;
@@ -95,9 +95,9 @@
       --scrim: rgba(10, 24, 20, 0.4);
       --shadow: 0 14px 40px rgba(16, 48, 40, 0.18);
       --lift: 0 6px 22px rgba(16, 48, 40, 0.1);
-      --aurora-1: rgba(40, 190, 130, 0.14);
-      --aurora-2: rgba(30, 170, 190, 0.12);
-      --aurora-3: rgba(110, 90, 230, 0.1);
+      --aurora-1: rgba(224, 168, 68, 0.12);
+      --aurora-2: rgba(38, 118, 108, 0.1);
+      --aurora-3: rgba(110, 90, 150, 0.08);
       --tk-c: #566f66;
       --tk-s: #146c3a;
       --tk-n: #8f5300;
@@ -128,9 +128,9 @@
     --text: #0f1f1a;
     --dim: #46605a;
     --faint: #546c64;
-    --accent: #0a7662;
+    --accent: #8a5a12;
     --accent-ink: #ffffff;
-    --accent-soft: rgba(10, 118, 98, 0.1);
+    --accent-soft: rgba(138, 90, 18, 0.1);
     --user-bg: #e0eee9;
     --code-bg: #eaf2ef;
     --code-head: #e0ebe7;
@@ -140,9 +140,9 @@
     --scrim: rgba(10, 24, 20, 0.4);
     --shadow: 0 14px 40px rgba(16, 48, 40, 0.18);
     --lift: 0 6px 22px rgba(16, 48, 40, 0.1);
-    --aurora-1: rgba(40, 190, 130, 0.14);
-    --aurora-2: rgba(30, 170, 190, 0.12);
-    --aurora-3: rgba(110, 90, 230, 0.1);
+    --aurora-1: rgba(224, 168, 68, 0.12);
+    --aurora-2: rgba(38, 118, 108, 0.1);
+    --aurora-3: rgba(110, 90, 150, 0.08);
     --tk-c: #566f66;
     --tk-s: #146c3a;
     --tk-n: #8f5300;
@@ -258,7 +258,7 @@ html.artifact .topbar { height: 52px; padding-top: 0; }
 .stage { position: relative; flex: 1; min-height: 0; }
 .aurora { position: absolute; inset: 0; overflow: hidden; pointer-events: none; opacity: 0; transition: opacity 0.7s ease; }
 .is-empty .aurora { opacity: 1; }
-.aurora i { position: absolute; width: 72vmax; height: 72vmax; border-radius: 50%; will-change: transform; }
+.aurora i { position: absolute; width: 58vmax; height: 58vmax; border-radius: 50%; will-change: transform; }
 .aurora i:nth-child(1) { left: -22vmax; top: -34vmax; background: radial-gradient(circle, var(--aurora-1), transparent 62%); animation: drift-a 52s ease-in-out infinite alternate; }
 .aurora i:nth-child(2) { right: -26vmax; top: -40vmax; background: radial-gradient(circle, var(--aurora-3), transparent 62%); animation: drift-b 61s ease-in-out infinite alternate; }
 .aurora i:nth-child(3) { left: 18vmax; top: -48vmax; background: radial-gradient(circle, var(--aurora-2), transparent 60%); animation: drift-c 44s ease-in-out infinite alternate; }
@@ -375,7 +375,7 @@ html.artifact .topbar { height: 52px; padding-top: 0; }
 /* ---------- composer ---------- */
 .composer-wrap { position: absolute; left: 0; right: 0; bottom: 0; padding: 22px var(--gr) calc(8px + env(safe-area-inset-bottom, 0px)) var(--gl); background: linear-gradient(180deg, transparent, var(--bg) 26px); pointer-events: none; }
 html.artifact .composer-wrap { padding-bottom: 8px; }
-.composer { pointer-events: auto; max-width: var(--col); margin: 0 auto; display: grid; gap: 4px; padding: 10px 10px 8px 14px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 20px; box-shadow: var(--lift); transition: border-color 0.15s; }
+.composer { pointer-events: auto; max-width: var(--col); margin: 0 auto; display: grid; gap: 4px; padding: 10px 10px 8px 14px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 16px; box-shadow: var(--lift); transition: border-color 0.15s; }
 .composer:focus-within { border-color: var(--accent); }
 .composer.dragging { border-color: var(--accent); background: var(--accent-soft); }
 .composer textarea { display: block; width: 100%; min-height: 28px; max-height: 220px; padding: 4px 0; resize: none; background: none; border: 0; outline: none; font-size: max(16px, 1rem); line-height: 1.5; }
@@ -409,7 +409,7 @@ html.artifact .composer-wrap { padding-bottom: 8px; }
 .pop-item svg { flex: none; }
 .pop-item[aria-selected="true"] { background: var(--accent-soft); }
 
-dialog.sheet { width: calc(100% - 32px); max-width: 30rem; max-height: calc(100dvh - 32px); margin: auto; padding: 0; background: var(--surface); color: var(--text); border: 1px solid var(--line-2); border-radius: 18px; box-shadow: var(--shadow); overflow: hidden; }
+dialog.sheet { width: calc(100% - 32px); max-width: 30rem; max-height: calc(100dvh - 32px); margin: auto; padding: 0; background: var(--surface); color: var(--text); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
 dialog.sheet.small { max-width: 24rem; }
 dialog.sheet::backdrop { background: var(--scrim); }
 .sheet-in { display: flex; flex-direction: column; max-height: calc(100dvh - 34px); }
