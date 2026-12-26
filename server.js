@@ -1158,6 +1158,55 @@ function createApp(cfg, deps) {
     return sendJson(res, 200, { ok: true }, { 'Set-Cookie': fbCookie(req, { u: uid, e: mail, r: j.refreshToken }) });
   }
 
+  // A reasonable, believable date of birth: a real calendar date, not in the future, and old enough to sign up.
+  const MIN_SIGNUP_AGE = 13;
+  function parseBirthday(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const [y, m, d] = value.split('-').map(Number);
+    const date = new Date(Date.UTC(y, m - 1, d));
+    if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return null;
+    if (y < 1905) return null;
+    const now = new Date();
+    const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    if (date.getTime() > today.getTime()) return null;
+    let age = today.getUTCFullYear() - y;
+    const hadBirthday = today.getUTCMonth() > m - 1 || (today.getUTCMonth() === m - 1 && today.getUTCDate() >= d);
+    if (!hadBirthday) age--;
+    return { value, age };
+  }
+  function parseFullName(value) {
+    if (typeof value !== 'string') return '';
+    // eslint-disable-next-line no-control-regex
+    const name = value.replace(/[\x00-\x1f\x7f]/g, '').trim().replace(/\s+/g, ' ');
+    return name.slice(0, 80);
+  }
+  // Best effort only: a new account is never refused because one of these follow-up calls failed.
+  async function setDisplayName(idToken, name) {
+    try {
+      const resp = await fbFetch('https://identitytoolkit.googleapis.com/v1/accounts:update?key=' + encodeURIComponent(fb.apiKey), {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idToken, displayName: name, returnSecureToken: false }),
+      });
+      if (!resp.ok) console.error('[firebase] could not set the display name: ' + resp.status);
+      await fbJson(resp, 1000);
+    } catch (e) { /* already logged */ }
+  }
+  const profilePath = (uid) => '/users/' + encodeURIComponent(uid) + '/profile/info';
+  async function writeProfileDoc(idToken, uid, name, birthday) {
+    try {
+      const resp = await fbFetch(FS_ROOT + profilePath(uid), {
+        method: 'PATCH', headers: { authorization: 'Bearer ' + idToken, 'content-type': 'application/json' },
+        body: JSON.stringify({ fields: {
+          name: { stringValue: name },
+          birthday: { stringValue: birthday },
+          created: { integerValue: String(Date.now()) },
+        } }),
+      });
+      if (!resp.ok) console.error('[firebase] could not save the new profile: ' + resp.status);
+      await fbJson(resp, 1000);
+    } catch (e) { /* already logged */ }
+  }
+
   async function handleFirebaseSignup(req, res) {
     if (!fbLive) throw new HttpError(503, 'auth_misconfigured', fb.broken);
     const ip = clientIp(req);
@@ -1167,10 +1216,15 @@ function createApp(cfg, deps) {
     const body = await readJson(req, 4096);
     const email = isPlainObject(body) && typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const password = isPlainObject(body) && typeof body.password === 'string' ? body.password : '';
+    const name = parseFullName(isPlainObject(body) ? body.name : '');
+    const birthday = parseBirthday(isPlainObject(body) ? body.birthday : '');
     if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email)) return sendError(res, 400, 'bad_email', 'Enter a valid email address.');
     // Sign-up is only ever open to emails the owner listed. With no list, nobody can sign up.
     if (!fb.allowed) return sendError(res, 403, 'signups_closed', 'Sign-up is closed. The owner has to list approved emails first.');
     if (!fb.allowed.has(email)) return sendError(res, 403, 'not_approved', NOT_APPROVED);
+    if (!name) return sendError(res, 400, 'bad_name', 'Enter your name.');
+    if (!birthday) return sendError(res, 400, 'bad_birthday', 'Enter a valid date of birth.');
+    if (birthday.age < MIN_SIGNUP_AGE) return sendError(res, 403, 'too_young', `You must be at least ${MIN_SIGNUP_AGE} years old to create an account.`);
     if (password.length < 8 || password.length > 512) return sendError(res, 400, 'weak_password', 'Use a password with at least 8 characters.');
     const resp = await fbFetch('https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=' + encodeURIComponent(fb.apiKey), {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -1178,7 +1232,11 @@ function createApp(cfg, deps) {
     });
     const j = await fbJson(resp, 100000);
     if (resp.ok && j && typeof j.idToken === 'string') {
-      await sendVerifyEmail(j.idToken);
+      await Promise.all([
+        sendVerifyEmail(j.idToken),
+        setDisplayName(j.idToken, name),
+        writeProfileDoc(j.idToken, j.localId, name, birthday.value),
+      ]);
       loginLimiter.reset(ip);
       return sendJson(res, 200, { ok: true, verify: true });
     }
@@ -1334,6 +1392,29 @@ function createApp(cfg, deps) {
     return sendError(res, 405, 'method_not_allowed', 'Method not allowed.', { Allow: 'GET, PUT, DELETE' });
   }
 
+  // ----- the signed-in person's own profile (name, date of birth) -----
+  async function handleProfile(req, res) {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    if (req.method !== 'GET') return sendError(res, 405, 'method_not_allowed', 'Method not allowed.', { Allow: 'GET' });
+    const wait = syncLimiter.blockedFor(user.uid);
+    if (wait) return sendError(res, 429, 'rate_limited', `Too many requests. Try again in ${wait} seconds.`, { 'Retry-After': String(wait) });
+    syncLimiter.add(user.uid);
+    let j;
+    try {
+      j = await fsCall(user, 'GET', profilePath(user.uid));
+    } catch (e) {
+      // An account made before this feature existed, or whose profile save failed, simply has none yet.
+      if (e instanceof HttpError && e.code === 'not_found') return sendJson(res, 200, { profile: null });
+      throw e;
+    }
+    const f = j.fields || {};
+    const name = fsStr(f.name);
+    const birthday = fsStr(f.birthday);
+    const created = fsInt(f.created);
+    return sendJson(res, 200, { profile: name ? { name, birthday: /^\d{4}-\d{2}-\d{2}$/.test(birthday) ? birthday : null, created: created || null } : null });
+  }
+
   // ----- body reading -----
   function readBody(req, limit) {
     return new Promise((resolve, reject) => {
@@ -1471,6 +1552,10 @@ function createApp(cfg, deps) {
     const q = req.url.indexOf('?');
     const p = q === -1 ? req.url : req.url.slice(0, q);
 
+    if (p === '/api/profile') {
+      if (!fb) return sendError(res, 404, 'not_found', 'Not found.');
+      return handleProfile(req, res);
+    }
     if (p === '/api/chats' || p.indexOf('/api/chats/') === 0) {
       if (!fb) return sendError(res, 404, 'not_found', 'Not found.');
       if (req.method !== 'GET') {

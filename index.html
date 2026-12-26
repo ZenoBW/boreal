@@ -456,6 +456,8 @@ textarea.plain:focus, input.plain:focus { border-color: var(--accent); }
 .gate-card h1 { margin: 0; font-size: 1.05rem; font-weight: 600; color: var(--dim); }
 .gate-note { margin: 0; color: var(--dim); font-size: 0.92rem; }
 .gate-note:empty { display: none; }
+.gate-dob { display: grid; gap: 4px; }
+.gate-hint { color: var(--faint); font-size: 0.82rem; }
 .gate-err { min-height: 1.3em; margin: 0; color: var(--danger); font-size: 0.92rem; }
 .gate form { display: grid; gap: 12px; }
 .link-btn { justify-self: start; background: none; border: none; padding: 0; margin: -4px 0; color: var(--accent); font-size: 0.88rem; cursor: pointer; text-decoration: underline; }
@@ -576,6 +578,10 @@ textarea.plain:focus, input.plain:focus { border-color: var(--accent); }
         <textarea class="plain" id="optInstr" maxlength="4000" placeholder="How should Boreal answer? For example: keep answers short, explain like I'm new to this."></textarea>
         <span class="count" id="instrCount">0 / 4000</span>
       </div>
+      <div class="field" id="fAccount" hidden>
+        <span class="lab">Account</span>
+        <p class="help" id="accountHelp"></p>
+      </div>
       <div class="field">
         <span class="lab">Your data</span>
         <p class="help" id="dataHelp">Chats are saved in this browser only.</p>
@@ -606,7 +612,13 @@ textarea.plain:focus, input.plain:focus { border-color: var(--accent); }
     <h1 id="gateTitle">Sign in to continue</h1>
     <form id="gateForm">
       <input class="plain" id="gateEmail" type="email" placeholder="Email" aria-label="Email" autocomplete="username" autocapitalize="none" spellcheck="false" hidden>
+      <input class="plain" id="gateName" type="text" placeholder="Full name" aria-label="Full name" autocomplete="name" maxlength="80" hidden>
+      <div class="gate-dob" id="gateDobWrap" hidden>
+        <label class="gate-hint" for="gateDob">Date of birth</label>
+        <input class="plain" id="gateDob" type="date" aria-label="Date of birth" autocomplete="bday">
+      </div>
       <input class="plain" id="gatePw" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+      <input class="plain" id="gateConfirm" type="password" placeholder="Confirm password" aria-label="Confirm password" autocomplete="new-password" hidden>
       <p class="gate-note" id="gateNote" role="status"></p>
       <p class="gate-err" id="gateErr" role="alert"></p>
       <button class="link-btn" id="gateForgot" type="button" hidden>Forgot password?</button>
@@ -2184,15 +2196,24 @@ const standalone = {
     throw { code: res.status === 401 ? 'bad_password' : 'login_failed', message: msg };
   },
 
-  async signup(password, email) {
+  async signup(password, email, name, birthday) {
     let res;
     try {
-      res = await fetch('/api/signup', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+      res = await fetch('/api/signup', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, name, birthday }) });
     } catch (e) { throw { code: 'network', message: "Can't reach the server. Check your connection." }; }
     if (res.ok) return true;
     let msg = 'Could not create the account (' + res.status + ').';
     try { const j = await res.json(); if (j && j.error && j.error.message) msg = j.error.message; } catch (e) { /* keep default */ }
     throw { code: 'signup_failed', message: msg };
+  },
+
+  async profile() {
+    try {
+      const res = await fetch('/api/profile', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) return null;
+      const j = await res.json();
+      return (j && j.profile) || null;
+    } catch (e) { return null; }
   },
 
   async resetPassword(email) {
@@ -2689,6 +2710,7 @@ const sync = {
   on: false, uid: '', email: '', rec: null, authLost: false,
   queue: new Set(), timer: 0, failures: 0, pullFail: 0, lastWarn: 0,
   tooBig: new Map(), chain: Promise.resolve(), started: false, lastPull: 0,
+  profileName: '', profileBirthday: '', profileLoaded: false,
 };
 const syncWhere = () => (sync.on ? 'this browser and your account' : 'this browser');
 function syncHelpText() {
@@ -2923,9 +2945,18 @@ function syncPull() {
     if (more) setTimeout(syncPull, 1500);
   });
 }
+async function syncLoadProfile() {
+  if (!sync.on) return;
+  const p = await standalone.profile();
+  sync.profileName = (p && p.name) || '';
+  sync.profileBirthday = (p && p.birthday) || '';
+  sync.profileLoaded = true;
+  if (els.settings.open) refreshAccountField();
+}
 function syncStart() {
   if (!sync.on || sync.started) return;
   sync.started = true;
+  syncLoadProfile();
   syncPull();
   // Every chat in the list counts as one read against Firebase's free daily allowance, so checks are spaced out.
   setInterval(() => { if (!document.hidden) syncPull(); }, 300000);
@@ -3186,6 +3217,19 @@ function applyTheme() {
   if (meta) meta.setAttribute('content', dark ? '#091210' : '#f4f8f6');
 }
 function applySize() { document.documentElement.setAttribute('data-size', state.settings.size); }
+function dobDisplay(iso) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '';
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' });
+}
+function refreshAccountField() {
+  byId('fAccount').hidden = !sync.on;
+  if (!sync.on) return;
+  const label = sync.profileName ? (sync.profileName + ' · ' + sync.email) : sync.email;
+  const dob = dobDisplay(sync.profileBirthday);
+  byId('accountHelp').textContent = label + (dob ? ' · Born ' + dob : '');
+}
 function openSettings() {
   closePop(false);
   const s = state.settings;
@@ -3199,6 +3243,7 @@ function openSettings() {
   byId('fTheme').hidden = MODE === 'artifact';
   byId('signOut').hidden = !(MODE === 'standalone' && state.cfg && state.cfg.authRequired);
   byId('dataHelp').textContent = syncHelpText();
+  refreshAccountField();
   showDialog(els.settings);
 }
 function wireSettings() {
@@ -3828,12 +3873,32 @@ function setGateMode(mode) {
   byId('gateSwitch').hidden = reset || !(state.cfg && state.cfg.authMode === 'firebase');
   byId('gateSwitch').textContent = up ? 'I already have an account' : 'Create account';
   byId('gateForgot').hidden = mode !== 'in';
+  byId('gateName').hidden = !up;
+  byId('gateName').required = up;
+  byId('gateDobWrap').hidden = !up;
+  byId('gateDob').required = up;
+  if (up) byId('gateDob').max = new Date().toISOString().slice(0, 10);
   byId('gatePw').hidden = reset;
   byId('gatePw').required = !reset;
+  byId('gateConfirm').hidden = !up;
+  byId('gateConfirm').required = up;
   byId('gatePw').autocomplete = up ? 'new-password' : 'current-password';
   byId('gatePw').placeholder = up ? 'Password (8 or more characters)' : 'Password';
   byId('gateNote').textContent = '';
   byId('gateErr').textContent = '';
+}
+// Rough client-side age check so people find out before typing a password, not after. The server checks again either way.
+function tooYoung(dob) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) return true;
+  const [y, m, d] = dob.split('-').map(Number);
+  const b = new Date(Date.UTC(y, m - 1, d));
+  if (b.getUTCFullYear() !== y || b.getUTCMonth() !== m - 1 || b.getUTCDate() !== d) return true;
+  const now = new Date();
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  if (b.getTime() > today.getTime()) return true;
+  let age = today.getUTCFullYear() - y;
+  if (!(today.getUTCMonth() > m - 1 || (today.getUTCMonth() === m - 1 && today.getUTCDate() >= d))) age--;
+  return age < 13;
 }
 function showGate(kind, message) {
   const login = kind === 'login';
@@ -4003,7 +4068,15 @@ function wireEvents() {
     ev.preventDefault();
     const pw = byId('gatePw').value;
     const email = state.cfg && state.cfg.authMode === 'firebase' ? byId('gateEmail').value.trim() : '';
-    if (gateMode === 'reset') { if (!email) return; } else if (!pw || (state.cfg && state.cfg.authMode === 'firebase' && !email)) return;
+    const name = byId('gateName').value.trim();
+    const dob = byId('gateDob').value;
+    if (gateMode === 'reset') { if (!email) return; }
+    else if (!pw || (state.cfg && state.cfg.authMode === 'firebase' && !email)) return;
+    else if (gateMode === 'up') {
+      if (!name) { byId('gateErr').textContent = 'Enter your name.'; byId('gateName').focus(); return; }
+      if (tooYoung(dob)) { byId('gateErr').textContent = 'Enter a valid date of birth. You must be at least 13.'; byId('gateDob').focus(); return; }
+      if (byId('gateConfirm').value !== pw) { byId('gateErr').textContent = "Those passwords don't match."; byId('gateConfirm').value = ''; byId('gateConfirm').focus(); return; }
+    }
     const go = byId('gateGo');
     go.disabled = true;
     byId('gateErr').textContent = '';
@@ -4018,9 +4091,9 @@ function wireEvents() {
         return;
       }
       if (gateMode === 'up') {
-        await standalone.signup(pw, email);
+        await standalone.signup(pw, email, name, dob);
         setGateMode('in');
-        byId('gatePw').value = '';
+        byId('gatePw').value = ''; byId('gateConfirm').value = '';
         byId('gateNote').textContent = 'We sent a verification link to ' + email + '. Open it, then sign in here. Check spam too.';
         byId('gatePw').focus();
         return;
